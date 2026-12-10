@@ -154,9 +154,9 @@ impl Drop for Summary {
 #[case("rsa_signature_4096_sha256_test.json")]
 #[case("rsa_signature_4096_sha384_test.json")]
 #[case("rsa_signature_4096_sha512_test.json")]
-// #[case("rsa_signature_8192_sha256_test.json")] TODO: needs disabling of maxsize
-// #[case("rsa_signature_8192_sha384_test.json")] TODO: needs disabling of maxsize
-// #[case("rsa_signature_8192_sha512_test.json")] TODO: needs disabling of maxsize
+#[case("rsa_signature_8192_sha256_test.json")]
+#[case("rsa_signature_8192_sha384_test.json")]
+#[case("rsa_signature_8192_sha512_test.json")]
 #[cfg(feature = "pkcs1v15")]
 fn test_rsa_pkcs1_verify(#[case] file: &str) {
     let path = format!("thirdparty/wycheproof/testvectors_v1/{file}");
