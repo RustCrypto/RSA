@@ -209,6 +209,8 @@ fn test_rsa_pkcs1_verify(#[case] file: &str) {
 #[case("rsa_pss_2048_sha256_mgf1_0_test.json")]
 #[case("rsa_pss_2048_sha256_mgf1_32_test.json")]
 #[case("rsa_pss_2048_sha384_mgf1_48_test.json")]
+#[case("rsa_pss_2048_sha512_224_mgf1_28_test.json")]
+#[case("rsa_pss_2048_sha512_256_mgf1_32_test.json")]
 #[case("rsa_pss_3072_sha256_mgf1_32_test.json")]
 #[case("rsa_pss_4096_sha256_mgf1_32_test.json")]
 #[case("rsa_pss_4096_sha384_mgf1_48_test.json")]
@@ -266,6 +268,20 @@ fn test_rsa_pss_verify(#[case] file: &str) {
                 "SHA-512" => {
                     let vk =
                         pss::VerifyingKey::<Sha512>::new_with_salt_len(key.clone(), group.salt_len);
+                    vk.verify(&test.msg, &sig)
+                }
+                "SHA-512/224" => {
+                    let vk = pss::VerifyingKey::<Sha512_224>::new_with_salt_len(
+                        key.clone(),
+                        group.salt_len,
+                    );
+                    vk.verify(&test.msg, &sig)
+                }
+                "SHA-512/256" => {
+                    let vk = pss::VerifyingKey::<Sha512_256>::new_with_salt_len(
+                        key.clone(),
+                        group.salt_len,
+                    );
                     vk.verify(&test.msg, &sig)
                 }
                 other => panic!("unhandled sha {other:?}"),
