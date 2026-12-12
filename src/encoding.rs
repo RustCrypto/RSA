@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 /// ObjectID for the RSA PSS keys
 pub const ID_RSASSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
 
-/// Maximum allowed modulus size in bits.
+/// Maximum allowed modulus size in bytes (8192 bits).
 #[allow(clippy::integer_division_remainder_used, reason = "constant")]
 const MAX_MODULUS_BITS: usize = PublicKey::MAX_SIZE / 8;
 
