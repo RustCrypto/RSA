@@ -22,7 +22,6 @@ WORKDIR /home/rustcrypto/RSA
 COPY --chown=rustcrypto Cargo.toml Cargo.lock README.md ./
 COPY --chown=rustcrypto src ./src
 COPY --chown=rustcrypto benches ./benches
-COPY --chown=rustcrypto checkct ./checkct
 COPY --chown=rustcrypto marvin-toolkit/Cargo.toml ./marvin-toolkit/
 COPY --chown=rustcrypto marvin-toolkit/src ./marvin-toolkit/src
 COPY --chown=rustcrypto --chmod=755 marvin-toolkit/entrypoint.sh ./marvin-toolkit/entrypoint.sh
