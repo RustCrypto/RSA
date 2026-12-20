@@ -11,10 +11,10 @@ keywords = ["rsa", "encryption", "security", "crypto"]
 categories = ["cryptography"]
 readme = "README.md"
 rust-version = "1.87"
-exclude = ["checkct/", "marvin-toolkit/", "thirdparty/"]
+exclude = ["ctverify/", "marvin-toolkit/", "thirdparty/"]
 
 [workspace]
-members = ["checkct", "checkct/checkct_macros", "marvin-toolkit"]
+members = ["marvin-toolkit"]
 default-members = ["."]
 resolver = "3"
 

@@ -1,0 +1,12 @@
+default = ["binsec"]
+# Thumb-1 lacks the atomic operations needed by Arc.
+targets = [
+    "aarch64-unknown-linux-gnu",
+    "riscv32imac-unknown-none-elf",
+    "thumbv7em-none-eabihf",
+    "x86_64-unknown-linux-gnu",
+]
+alloc = true
+default-features = false
+features = ["hazmat"]
+workspace-dependencies = ["crypto-bigint", "zeroize"]
