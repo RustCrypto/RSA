@@ -95,7 +95,6 @@ pub fn rsa_decrypt<R: TryCryptoRng + ?Sized>(
             // precomputed: dP = (1/e) mod (p-1) = d mod (p-1)
             // precomputed: dQ = (1/e) mod (q-1) = d mod (q-1)
 
-            // TODO(tarcieri): zeroize intermediates
             let p_params = BoxedMontyParams::from(p.clone());
             let q_params = BoxedMontyParams::from(q.clone());
 
@@ -117,33 +116,40 @@ pub fn rsa_decrypt<R: TryCryptoRng + ?Sized>(
             // Exponentiate modulo independently blinded primes, then reduce both residues back
             // to the original primes before using the precomputed qInv for CRT recombination.
             let (mut m1, m2) = if let Some(rng) = rng {
-                (
-                    pow_mod_blinded(rng, &c, dp, &p_params)?,
-                    pow_mod_blinded(rng, &c, dq, &q_params)?.retrieve(),
-                )
+                let m1 = Zeroizing::new(pow_mod_blinded(rng, &c, dp, &p_params)?);
+                let m2_monty = Zeroizing::new(pow_mod_blinded(rng, &c, dq, &q_params)?);
+                (m1, Zeroizing::new(m2_monty.retrieve()))
             } else {
-                (
-                    to_monty(&c, &p_params).pow(dp),
-                    to_monty(&c, &q_params).pow(dq).retrieve(),
-                )
+                let c_p = Zeroizing::new(to_monty(&c, &p_params));
+                let m1 = Zeroizing::new(c_p.pow(dp));
+                let c_q = Zeroizing::new(to_monty(&c, &q_params));
+                let m2_monty = Zeroizing::new(c_q.pow(dq));
+                (m1, Zeroizing::new(m2_monty.retrieve()))
             };
 
             // (m1 - m2) mod p, also supporting custom keys with unequal public widths.
-            let m2r = to_monty(&m2, &p_params);
-            m1 -= &m2r;
+            let m2r = Zeroizing::new(to_monty(&m2, &p_params));
+            *m1 -= &*m2r;
 
             // precomputed: qInv = (1/q) mod p
 
             // h = qInv.(m1 - m2) mod p
-            let h = (qinv * m1).retrieve();
+            let h_monty = Zeroizing::new(qinv * &*m1);
+            let h = Zeroizing::new(h_monty.retrieve());
 
             // m = m2 + h.q
             // With m2 < q and h < p, m < n even when the exponentiations used blinded moduli.
-            let m2 = m2.try_resize(n.bits_precision()).ok_or(Error::Internal)?;
-            let hq = h
-                .concatenating_mul(priv_key.primes()[1].as_ref())
-                .try_resize(n.bits_precision())
-                .ok_or(Error::Internal)?;
+            let m2 = Zeroizing::new(
+                (&*m2)
+                    .try_resize(n.bits_precision())
+                    .ok_or(Error::Internal)?,
+            );
+            let hq_full = Zeroizing::new(h.concatenating_mul(priv_key.primes()[1].as_ref()));
+            let hq = Zeroizing::new(
+                (&*hq_full)
+                    .try_resize(n.bits_precision())
+                    .ok_or(Error::Internal)?,
+            );
             m2.wrapping_add(&hq)
         }
         _ => {
@@ -162,6 +168,7 @@ pub fn rsa_decrypt<R: TryCryptoRng + ?Sized>(
     match ir {
         Some(ref ir) => {
             // unblind
+            let m = Zeroizing::new(m);
             let res = unblind(&m, ir, n_params);
             Ok(res)
         }
@@ -190,13 +197,20 @@ pub fn rsa_decrypt_and_check<R: TryCryptoRng + ?Sized>(
     rng: Option<&mut R>,
     c: &BoxedUint,
 ) -> Result<BoxedUint> {
-    let m = rsa_decrypt(rng, priv_key, c)?;
+    let mut m = rsa_decrypt(rng, priv_key, c)?;
 
     // In order to defend against errors in the CRT computation, m^e is
     // calculated, which should match the original ciphertext.
-    let check = rsa_encrypt(priv_key, &m)?;
+    let check = match rsa_encrypt(priv_key, &m) {
+        Ok(check) => check,
+        Err(err) => {
+            m.zeroize();
+            return Err(err);
+        }
+    };
 
     if c != &check {
+        m.zeroize();
         return Err(Error::Internal);
     }
 
@@ -209,7 +223,7 @@ fn blind<R: TryCryptoRng + ?Sized, K: PublicKeyParts>(
     key: &K,
     c: &BoxedUint,
     n_params: &BoxedMontyParams,
-) -> Result<(BoxedUint, BoxedUint)> {
+) -> Result<(BoxedUint, Zeroizing<BoxedUint>)> {
     // Blinding involves multiplying c by r^e.
     // Then the decryption operation performs (m^e * r^e)^d mod n
     // which equals mr mod n. The factor of r can then be removed
@@ -217,24 +231,24 @@ fn blind<R: TryCryptoRng + ?Sized, K: PublicKeyParts>(
     debug_assert_eq!(&key.n().clone().get(), n_params.modulus());
     let bits = key.n_bits_precision();
 
-    let mut r: BoxedUint = BoxedUint::zero_with_precision(bits);
-    let mut ir: Option<BoxedUint> = None;
+    let mut r = Zeroizing::new(BoxedUint::zero_with_precision(bits));
+    let mut ir: Option<Zeroizing<BoxedUint>> = None;
     while ir.is_none() {
-        r = BoxedUint::try_random_mod_vartime(rng, key.n()).map_err(|_| Error::Rng)?;
+        r = Zeroizing::new(
+            BoxedUint::try_random_mod_vartime(rng, key.n()).map_err(|_| Error::Rng)?,
+        );
 
         // r^-1 (mod n)
-        ir = r.invert_mod(key.n()).into();
+        ir = Option::from(r.invert_mod(key.n())).map(Zeroizing::new);
     }
 
     let blinded = {
         // r^e (mod n)
         let e = key.e();
-        let mut rpowe = pow_mod_params_vartime_exp_bits(&r, e, e.bit_width(), n_params);
+        let rpowe = pow_mod_params_vartime_exp_bits(&r, e, e.bit_width(), n_params);
+        let rpowe = Zeroizing::new(rpowe);
         // c * r^e (mod n)
-        let c = c.mul_mod(&rpowe, n_params.modulus().as_nz_ref());
-        rpowe.zeroize();
-
-        c
+        c.mul_mod(&rpowe, n_params.modulus().as_nz_ref())
     };
 
     let ir = ir.expect("loop exited");
@@ -266,7 +280,9 @@ fn unblind(m: &BoxedUint, unblinder: &BoxedUint, n_params: &BoxedMontyParams) ->
 ///
 /// Constant-time with respect to `base` and `exp`
 fn pow_mod_params(base: &BoxedUint, exp: &BoxedUint, n_params: &BoxedMontyParams) -> BoxedUint {
-    to_monty(base, n_params).pow(exp).retrieve()
+    let base = Zeroizing::new(to_monty(base, n_params));
+    let powered = Zeroizing::new(base.pow(exp));
+    powered.retrieve()
 }
 
 /// Computes `base.pow_mod(exp, n)` with a bounded exponent and precomputed `n_params`.
@@ -279,9 +295,9 @@ fn pow_mod_params_vartime_exp_bits(
     exp_bits: u32,
     n_params: &BoxedMontyParams,
 ) -> BoxedUint {
-    to_monty(base, n_params)
-        .pow_bounded_exp(exp, exp_bits)
-        .retrieve()
+    let base = Zeroizing::new(to_monty(base, n_params));
+    let powered = Zeroizing::new(base.pow_bounded_exp(exp, exp_bits));
+    powered.retrieve()
 }
 
 /// The following (deterministic) algorithm also recovers the prime factors `p` and `q` of a modulus `n`, given the
@@ -304,42 +320,49 @@ pub fn recover_primes(
     let bits = d.bits_precision() * 2;
     let one = BoxedUint::one_with_precision(bits);
     let e = e.resize_unchecked(d.bits_precision());
-    let d = d.resize_unchecked(d.bits_precision());
+    let d = Zeroizing::new(d.resize_unchecked(d.bits_precision()));
     let n = n.resize_unchecked(bits);
 
-    let a1 = d.concatenating_mul(&e) - &one;
-    let a2 = (n.as_ref() - &one).gcd(&a1);
-    let a = a1.concatenating_mul(&a2);
+    let de = Zeroizing::new(d.concatenating_mul(&e));
+    let a1 = Zeroizing::new(&*de - &one);
+    let a2 = Zeroizing::new((n.as_ref() - &one).gcd(&a1));
+    let a = Zeroizing::new(a1.concatenating_mul(&a2));
     let n = n.resize_unchecked(a.bits_precision());
 
     // 2. Let m = floor(a /n) and r = a – m n, so that a = m n + r and 0 ≤ r < n.
-    let m = &a / &n;
-    let r = a - m.concatenating_mul(&*n);
+    let m = Zeroizing::new(&*a / &n);
+    let m_n = Zeroizing::new(m.concatenating_mul(&*n));
+    let r = Zeroizing::new(&*a - &*m_n);
     let n = n.get();
 
     // 3. Let b = ( (n – r)/(m + 1) ) + 1; if b is not an integer or b^2 ≤ 4n, then output an error indicator,
     //    and exit without further processing.
-    let modulus_check = (&n - &r) % NonZero::new(&m + &one).expect("adding 1");
+    let n_minus_r = Zeroizing::new(&n - &*r);
+    let m_plus_one = NonZero::new(&*m + &one).expect("adding 1");
+    let modulus_check = Zeroizing::new(&*n_minus_r % &m_plus_one);
     if (!modulus_check.is_zero()).into() {
+        m_plus_one.get().zeroize();
         return Err(Error::InvalidArguments);
     }
-    let b = ((&n - &r) / NonZero::new(&m + &one).expect("adding one")) + one;
+    let quotient = Zeroizing::new(&*n_minus_r / &m_plus_one);
+    m_plus_one.get().zeroize();
+    let b = Zeroizing::new(&*quotient + &one);
 
     let four = BoxedUint::from(4u32);
     let four_n = n.concatenating_mul(&four);
-    let b_squared = b.concatenating_square();
+    let b_squared = Zeroizing::new(b.concatenating_square());
 
-    if b_squared <= four_n {
+    if *b_squared <= four_n {
         return Err(Error::InvalidArguments);
     }
-    let b_squared_minus_four_n = b_squared - four_n;
+    let b_squared_minus_four_n = Zeroizing::new(&*b_squared - &four_n);
 
     // 4. Let ϒ be the positive square root of b^2 – 4n; if ϒ is not an integer,
     //    then output an error indicator, and exit without further processing.
-    let y = b_squared_minus_four_n.floor_sqrt();
+    let y = Zeroizing::new(b_squared_minus_four_n.floor_sqrt());
 
-    let y_squared = y.concatenating_square();
-    let sqrt_is_whole_number = y_squared == b_squared_minus_four_n;
+    let y_squared = Zeroizing::new(y.concatenating_square());
+    let sqrt_is_whole_number = *y_squared == *b_squared_minus_four_n;
     if !sqrt_is_whole_number {
         return Err(Error::InvalidArguments);
     }
@@ -348,8 +371,10 @@ pub fn recover_primes(
     let two = NonZero::new(BoxedUint::from(2u64))
         .expect("2 is non zero")
         .resize_unchecked(bits);
-    let p = (&b + &y) / &two;
-    let q = (b - y) / two;
+    let b_plus_y = Zeroizing::new(&*b + &*y);
+    let b_minus_y = Zeroizing::new(&*b - &*y);
+    let p = &*b_plus_y / &two;
+    let q = &*b_minus_y / &two;
 
     Ok((p, q))
 }
@@ -357,11 +382,11 @@ pub fn recover_primes(
 /// Compute the modulus of a key from its primes.
 pub(crate) fn compute_modulus(primes: &[BoxedUint]) -> Odd<BoxedUint> {
     let mut primes = primes.iter();
-    let mut out = primes.next().expect("must at least be one prime").clone();
+    let mut out = Zeroizing::new(primes.next().expect("must at least be one prime").clone());
     for p in primes {
-        out = out.concatenating_mul(&p);
+        out = Zeroizing::new(out.concatenating_mul(p));
     }
-    Odd::new(out).expect("modulus must be odd")
+    Odd::new(core::mem::take(&mut *out)).expect("modulus must be odd")
 }
 
 /// Compute the private exponent from its primes (p and q) and public exponent
@@ -375,17 +400,20 @@ pub(crate) fn compute_private_exponent_euler_totient(
         return Err(Error::InvalidPrime);
     }
     let bits = primes[0].bits_precision();
-    let mut totient = BoxedUint::one_with_precision(bits);
+    let mut totient = Zeroizing::new(BoxedUint::one_with_precision(bits));
 
     for prime in primes {
-        totient = totient.concatenating_mul(&(prime - &BoxedUint::one()));
+        let pm1 = Zeroizing::new(prime - &BoxedUint::one());
+        totient = Zeroizing::new(totient.concatenating_mul(&*pm1));
     }
     let exp = exp.resize_unchecked(totient.bits_precision());
 
     // NOTE: `mod_inverse` checks if `exp` evenly divides `totient` and returns `None` if so.
     // This ensures that `exp` is not a factor of any `(prime - 1)`.
-    let totient = NonZero::new(totient).expect("known");
-    match exp.invert_mod(&totient).into_option() {
+    let totient = NonZero::new(core::mem::take(&mut *totient)).expect("known");
+    let res = exp.invert_mod(&totient).into_option();
+    totient.get().zeroize();
+    match res {
         Some(res) => Ok(res),
         None => Err(Error::InvalidPrime),
     }
@@ -406,14 +434,18 @@ pub(crate) fn compute_private_exponent_carmicheal(
     exp: &BoxedUint,
 ) -> Result<BoxedUint> {
     let one = BoxedUint::one();
-    let p1 = p - &one;
-    let q1 = q - &one;
+    let p1 = Zeroizing::new(p - &one);
+    let q1 = Zeroizing::new(q - &one);
 
     // LCM inlined
-    let gcd = p1.gcd(&q1);
-    let lcm = (p1 / NonZero::new(gcd).expect("gcd is non zero")).concatenating_mul(&q1);
+    let gcd = NonZero::new(p1.gcd(&q1)).expect("gcd is non zero");
+    let p1_div_gcd = Zeroizing::new(&*p1 / &gcd);
+    gcd.get().zeroize();
+    let lcm = NonZero::new(p1_div_gcd.concatenating_mul(&*q1)).expect("non zero");
     let exp = exp.resize_unchecked(lcm.bits_precision());
-    if let Some(d) = exp.invert_mod(&NonZero::new(lcm).expect("non zero")).into() {
+    let d = exp.invert_mod(&lcm).into_option();
+    lcm.get().zeroize();
+    if let Some(d) = d {
         Ok(d)
     } else {
         // `exp` evenly divides `lcm`
@@ -530,5 +562,40 @@ mod tests {
             let expected = x.rem_vartime(nz).resize_unchecked(2048);
             assert_eq!(to_monty(&x, &params).retrieve(), expected);
         }
+    }
+
+    #[test]
+    fn rsa_decrypt_and_check_crt_and_non_crt() {
+        use crate::PrivateKey;
+        use rand::{SeedableRng, rngs::ChaCha8Rng};
+
+        let mut key =
+            PrivateKey::from_p_q(61u64.into(), 53u64.into(), 17u64.into()).expect("valid key");
+        let bits = key.n_bits_precision();
+        let plaintext = BoxedUint::from(42u64).resize_unchecked(bits);
+        let ciphertext = rsa_encrypt(&key, &plaintext).expect("encrypt");
+        let mut rng = ChaCha8Rng::seed_from_u64(0);
+
+        // Blinded and unblinded CRT decryption
+        assert_eq!(
+            rsa_decrypt_and_check(&key, Some(&mut rng), &ciphertext).expect("crt blinded"),
+            plaintext
+        );
+        assert_eq!(
+            rsa_decrypt_and_check::<ChaCha8Rng>(&key, None, &ciphertext).expect("crt unblinded"),
+            plaintext
+        );
+
+        // Blinded and unblinded non-CRT decryption
+        key.clear_precomputed();
+        assert_eq!(
+            rsa_decrypt_and_check(&key, Some(&mut rng), &ciphertext).expect("non-crt blinded"),
+            plaintext
+        );
+        assert_eq!(
+            rsa_decrypt_and_check::<ChaCha8Rng>(&key, None, &ciphertext)
+                .expect("non-crt unblinded"),
+            plaintext
+        );
     }
 }
